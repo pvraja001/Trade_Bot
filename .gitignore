@@ -1,16 +1,11 @@
-# Python-generated files
-__pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-
-# Virtual environments
-.venv
-
-# environment variables
 .env
-
-# logs
+.env.*
+*.bak
+*.bak2
+*.log
+__pycache__/
+*.pyc
+signals.json
 logs/
+cache/
+data/
