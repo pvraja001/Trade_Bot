@@ -1,4 +1,5 @@
 import argparse
+import math
 import csv
 import io
 import json
@@ -447,6 +448,11 @@ INDEX_WORKFLOW_10M_MIN_BARS: int = _env_int("INDEX_WORKFLOW_10M_MIN_BARS", 4)
 # If the 3m series is also incomplete, the cycle simply waits.
 INDEX_WORKFLOW_EARLY_3M: bool = _env_bool("INDEX_WORKFLOW_EARLY_3M", True)
 INDEX_WORKFLOW_3M_MIN_BARS: int = _env_int("INDEX_WORKFLOW_3M_MIN_BARS", 7)
+# 3m scan window (user-configured): use 3m candles between 09:15 and 09:40.
+INDEX_WORKFLOW_3M_WINDOW_START: dt_time = dt_time(9, 15)
+INDEX_WORKFLOW_3M_WINDOW_END: dt_time = dt_time(9, 40)
+# 5m evaluation starts at 09:50 (after 7 completed 5m bars from 09:15).
+INDEX_WORKFLOW_5M_EVAL_START: dt_time = dt_time(9, 50)
 INDEX_WORKFLOW_5M_LOOKBACK: int = _env_int("INDEX_WORKFLOW_5M_LOOKBACK", 6)
 INDEX_WORKFLOW_10M_LOOKBACK: int = _env_int("INDEX_WORKFLOW_10M_LOOKBACK", 5)
 # 10m momentum rule: require price above VWAP and a positive short-term slope.
@@ -3392,8 +3398,12 @@ def select_universe(
     return merge_activity_universe(universe, logger=logger, smart_api=smart_api)
 
 
-def login_smartapi(logger: logging.Logger) -> Tuple[Optional[Any], str]:
-    """Authenticate with SmartApi using .env or environment variables."""
+def login_smartapi(logger: logging.Logger) -> Tuple[Optional[Any], str, Dict[str, str]]:
+    """Authenticate with SmartApi using .env or environment variables.
+
+    Returns (smart_api, client_code, auth) where auth contains jwt/feed/api tokens
+    needed for SmartWebSocketV2 live streaming.
+    """
     load_env_file(logger=logger)
     api_key = os.getenv("SMARTAPI_API_KEY", "").strip()
     client_code = os.getenv("SMARTAPI_CLIENT_CODE", "").strip()
@@ -3404,7 +3414,7 @@ def login_smartapi(logger: logging.Logger) -> Tuple[Optional[Any], str]:
         logger.info(
             "SmartApi credentials/SDK not set in env; running in stand-by/dry mode."
         )
-        return None, client_code or "OFFLINE"
+        return None, client_code or "OFFLINE", {}
 
     if not totp_secret:
         raise RuntimeError(
@@ -3433,8 +3443,27 @@ def login_smartapi(logger: logging.Logger) -> Tuple[Optional[Any], str]:
     if not (isinstance(session, dict) and str(session.get("status")).lower() == "true"):
         raise RuntimeError(f"SmartApi login failed: {session}")
 
-    logger.info(f"Logged in as {client_code}")
-    return obj, client_code
+    data = session.get("data") or {}
+    jwt_token = str(data.get("jwtToken") or "").strip()
+    feed_token = ""
+    try:
+        # Per SmartAPI guidelines: fetch feed token from API after login.
+        feed_token = str(obj.getfeedToken() or "").strip()
+    except Exception as exc:
+        logger.warning(f"getfeedToken() failed (will try session feedToken): {exc}")
+    if not feed_token:
+        feed_token = str(data.get("feedToken") or data.get("feedtoken") or "").strip()
+
+    auth = {
+        "api_key": api_key,
+        "client_code": client_code,
+        "jwt_token": jwt_token,
+        "feed_token": feed_token,
+    }
+    logger.info(
+        f"Logged in as {client_code} (jwt={'yes' if jwt_token else 'no'}, feed={'yes' if feed_token else 'no'})"
+    )
+    return obj, client_code, auth
 
 
 def fetch_ltp_safe(
@@ -3785,14 +3814,19 @@ def get_activity_rows(
     if USE_NSE_MOVERS_UNIVERSE:
         _merge(fetch_nse_movers(logger))
 
-    # Merge high-momentum deal stocks from scanner.py & email report once per day
+    # Merge high-momentum POSITIVE deal stocks from scanner.py & email report once per day.
+    # Rule: only positive news is used alongside pre-open; negative is ignored.
     try:
         import scanner as _news_scanner
-        _report, _news_rows = _news_scanner.get_intraday_signals(min_score=7)
+        _report, _news_rows = _news_scanner.get_intraday_signals(min_score=7, include_negative=False)
+        _news_rows = [r for r in (_news_rows or []) if str(r.get("bias", "")).upper() == "BUY"]
         if _news_rows:
             _merge(_news_rows)
             if logger:
-                logger.info(f"News scanner: merged {len(_news_rows)} deal stocks into activity universe")
+                logger.info(
+                    f"News scanner: merged {len(_news_rows)} POSITIVE deal stocks into activity universe "
+                    f"(negative news ignored)"
+                )
             if _email_reporting_configured() and EMAIL_TO:
                 import smtplib as _smtplib
                 from email.message import EmailMessage as _EmailMessage
@@ -4018,14 +4052,22 @@ def fetch_broker_snapshot(smart_api: Any, logger: logging.Logger) -> Dict[str, A
         raw_rms = smart_api.rmsLimit()
         if isinstance(raw_rms, dict) and raw_rms.get("status") and isinstance(raw_rms.get("data"), dict):
             d = raw_rms["data"]
+            # Angel sometimes uses different key casing/variants across SDK versions.
             snapshot["funds"] = {
-                "availablecash": d.get("availablecash"),
-                "availablelimitmargin": d.get("availablelimitmargin"),
+                "availablecash": d.get("availablecash") if d.get("availablecash") not in (None, "") else d.get("availableCash"),
+                "availablelimitmargin": d.get("availablelimitmargin") if d.get("availablelimitmargin") not in (None, "") else d.get("availableintradaypayin"),
                 "net": d.get("net"),
-                "utiliseddebits": d.get("utiliseddebits"),
+                "utiliseddebits": d.get("utiliseddebits") if d.get("utiliseddebits") not in (None, "") else d.get("utiliseddebits"),
+                "m2munrealized": d.get("m2munrealized"),
+                "m2mrealized": d.get("m2mrealized"),
             }
+            logger.info(f"Broker funds fetched: availablecash={snapshot['funds'].get('availablecash')} net={snapshot['funds'].get('net')}")
+        else:
+            errors.append(f"funds: {raw_rms}")
+            logger.warning(f"Broker funds fetch unexpected response: {raw_rms}")
     except Exception as exc:
         errors.append(f"funds: {exc}")
+        logger.warning(f"Broker funds fetch failed: {exc}")
 
     if errors:
         snapshot["error"] = "; ".join(errors)
@@ -5599,6 +5641,12 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
 
   <div class="card">
+    <h2>Entry Condition Failures (09:40-10:30, 3m/5m)</h2>
+    <div class="meta" style="margin-bottom:8px;">Shows per-condition PASS/FAIL for candidate entry checks in the 09:40-10:30 window.</div>
+    <div class="table-wrap" id="entryFailures"></div>
+  </div>
+
+  <div class="card">
     <h2>Live Execution Logs</h2>
     <div class="logs" id="logsBox"></div>
   </div>
@@ -5652,7 +5700,7 @@ async function fetchStatus() {
       ['Realized Net P&L', `<span class="${pnlClass(s.net_pnl)}">${fmtNum(s.net_pnl, '₹')}</span>`],
       ['Unrealized P&L', `<span class="${pnlClass(s.unrealized_pnl)}">${fmtNum(s.unrealized_pnl, '₹')}</span>`],
       ['Est. Charges', fmtNum(s.estimated_charges, '₹')],
-      ['Broker Cash', funds.availablecash ? fmtNum(funds.availablecash, '₹') : '-'],
+      ['Broker Cash', (funds.availablecash !== undefined && funds.availablecash !== null && funds.availablecash !== '') ? fmtNum(funds.availablecash, '₹') : ((funds.net !== undefined && funds.net !== null && funds.net !== '') ? fmtNum(funds.net, '₹') : '-')],
       ['Budget / Leverage', `₹${d.config.daily_budget_inr} (${d.config.leverage}x)`],
     ];
     document.getElementById('summaryCards').innerHTML = cards.map(
@@ -5735,6 +5783,29 @@ async function fetchStatus() {
     document.getElementById('skipChips').innerHTML = skips.length
       ? skips.map(([k, v]) => `<span class="chip">${esc(k)}: <b>${v}</b></span>`).join('')
       : '<span class="meta">No skips recorded yet.</span>';
+
+    const events = (d.scan_events || []).filter(e => String(e.status || '').toUpperCase().includes('FAIL'));
+    const failRows = events.slice(0, 30).map(e => {
+      const details = e.condition_details || {};
+      const condText = Object.keys(details).length
+        ? Object.entries(details).map(([k,v]) => `${k}=${v.ok ? 'PASS' : 'FAIL'}`).join(', ')
+        : '-';
+      const failed = (e.failed_conditions || []).join(', ');
+      return [
+        esc(e.time || '-'),
+        esc(e.symbol || '-'),
+        esc(e.bucket || '-'),
+        esc(e.price ?? '-'),
+        `<span class="neg">${esc(failed || '-')}</span>`,
+        esc(condText),
+        esc(e.reason || '-'),
+      ];
+    });
+    document.getElementById('entryFailures').innerHTML = renderTable(
+      ['Time', 'Symbol', 'Window/Stage', 'Price', 'Failed Conditions', 'Per-Condition', 'Reason'],
+      failRows,
+      'No entry condition failures recorded in 09:40-10:30 window yet.'
+    );
 
     const logsBox = document.getElementById('logsBox');
     const atBottom = logsBox.scrollTop + logsBox.clientHeight >= logsBox.scrollHeight - 25;
@@ -6185,6 +6256,24 @@ def run_loop(
     )
 
     dashboard_srv = start_dashboard_server(ctx, host=host, port=port)
+    dashboard_url = f"http://{host}:{port}"
+    if dashboard_srv is not None:
+        logger.info(f"Browser dashboard running at {dashboard_url}")
+        print(f"DASHBOARD_URL={dashboard_url}")
+        # Best-effort auto-open on Android/Termux (no-op if unavailable).
+        try:
+            import shutil, subprocess
+            opened = False
+            if shutil.which("termux-open-url"):
+                subprocess.Popen(["termux-open-url", dashboard_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                opened = True
+            elif shutil.which("am"):
+                subprocess.Popen(["am", "start", "-a", "android.intent.action.VIEW", "-d", dashboard_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                opened = True
+            if opened:
+                logger.info(f"Opened dashboard in browser: {dashboard_url}")
+        except Exception as e:
+            logger.debug(f"Could not auto-open browser: {e}")
     if dashboard_srv is not None:
         logger.info(f"Browser dashboard running at http://{host}:{port}")
         print(f"DASHBOARD_URL=http://{host}:{port}")
@@ -8263,12 +8352,61 @@ def _evaluate_entry_rule(
     }
     passed = all(checks.values())
     failed = [name for name, ok in checks.items() if not ok]
+    passed_names = [name for name, ok in checks.items() if ok]
+    # Per-condition detail for logs/dashboard (especially 09:40-10:30 entry window).
+    condition_details = {
+        "breakout": {
+            "ok": checks["breakout"],
+            "close": round(last_close, 2),
+            "prior_high": round(prior_high, 2),
+            "breakout_pct": round(breakout_pct, 3),
+            "min_breakout_pct": MIN_BREAKOUT_PCT,
+        },
+        "volume": {
+            "ok": checks["volume"],
+            "last_volume": int(float(last[5])),
+            "avg_volume": round(avg_vol, 2),
+            "volume_ratio": round(vol_ratio, 2),
+            "min_volume_ratio": MIN_VOLUME_RATIO,
+            "min_bar_volume": MIN_BAR_VOLUME,
+        },
+        "rsi": {
+            "ok": checks["rsi"],
+            "rsi": round(float(rsi), 2) if rsi is not None else None,
+            "min_rsi": MIN_RSI,
+            "max_rsi": MAX_RSI,
+        },
+        "vwap": {
+            "ok": checks["vwap"],
+            "close": round(last_close, 2),
+            "vwap": round(float(vwap), 2) if vwap else None,
+            "vwap_ext_pct": round(vwap_ext, 2),
+            "max_vwap_ext_pct": MAX_VWAP_EXT_PCT,
+        },
+        "macd": {
+            "ok": checks["macd"],
+            "state": macd_state,
+            "macd": round(float(macd["macd"]), 4) if macd else None,
+            "signal": round(float(macd["signal"]), 4) if macd else None,
+            "histogram": round(float(macd["histogram"]), 4) if macd else None,
+        },
+    }
+    condition_lines = []
+    for name, detail in condition_details.items():
+        mark = "PASS" if detail.get("ok") else "FAIL"
+        info = ", ".join(f"{k}={v}" for k, v in detail.items() if k != "ok")
+        condition_lines.append(f"{name.upper()}={mark} ({info})")
     return {
         "passed": passed,
         "sufficient": True,
         "price": round(last_close, 2),
         "reason": "ok" if passed else f"{label}_" + "_".join(failed),
         "checks": checks,
+        "failed_conditions": failed,
+        "passed_conditions": passed_names,
+        "condition_details": condition_details,
+        "condition_lines": condition_lines,
+        "condition_summary": " | ".join(condition_lines),
         "breakout_pct": round(breakout_pct, 3),
         "volume_ratio": round(vol_ratio, 2),
         "rsi": round(float(rsi), 2) if rsi is not None else None,
@@ -8303,6 +8441,58 @@ def evaluate_3m_entry(
         min_bars=INDEX_WORKFLOW_3M_MIN_BARS,
         label="3m",
     )
+
+
+def _is_entry_failure_log_window(now_ist: Optional[datetime]) -> bool:
+    """Window where user wants per-condition failure visibility (09:40-10:30 IST)."""
+    now_ist = now_ist or datetime.now(IST)
+    t = now_ist.time()
+    return dt_time(9, 40) <= t <= dt_time(10, 30)
+
+
+def _log_entry_condition_failure(
+    logger: logging.Logger,
+    ctx: Optional["DashboardState"],
+    *,
+    symbol: str,
+    label: str,
+    result: Dict[str, Any],
+    stage: str,
+    now_ist: Optional[datetime] = None,
+) -> None:
+    """Print each entry condition (PASS/FAIL) to logs and record for dashboard."""
+    now_ist = now_ist or datetime.now(IST)
+    if not _is_entry_failure_log_window(now_ist):
+        return
+    lines = result.get("condition_lines") or []
+    details = result.get("condition_details") or {}
+    failed = result.get("failed_conditions") or []
+    passed = result.get("passed_conditions") or []
+    summary = result.get("condition_summary") or result.get("reason") or "entry_failed"
+    logger.info(
+        "[ENTRY FAIL %s] %s %s price=%s bar=%s passed=%s failed=%s reason=%s",
+        label.upper(), symbol, stage, result.get("price"), result.get("bar_time"),
+        passed, failed or ["unknown"], result.get("reason"),
+    )
+    for line in lines:
+        logger.info("[ENTRY FAIL %s] %s | %s", label.upper(), symbol, line)
+    if ctx is not None:
+        try:
+            ctx.record_scan_event({
+                "time": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"),
+                "symbol": symbol,
+                "status": "ENTRY_CONDITION_FAIL",
+                "reason": summary,
+                "bucket": f"{label.upper()} {stage} 09:40-10:30",
+                "failed_conditions": failed,
+                "passed_conditions": passed,
+                "condition_details": details,
+                "condition_lines": lines,
+                "price": result.get("price"),
+                "bar_time": result.get("bar_time"),
+            })
+        except Exception:
+            pass
 
 
 def evaluate_10m_breakout(
@@ -8719,17 +8909,85 @@ def run_index_scaling_workflow(
         f"immediate={immediate}"
     )
 
+    # Start dashboard immediately so GUI is available while we wait for pre-open/scanner.
+    state = DailyTradeState()
+    ctx = RuntimeContext(state=state, logger=logger)
+    ctx.dry_run = not live_mode
+    ctx.mode = "LIVE" if live_mode else "DRY_RUN"
+    ctx.phase = "STARTING"
+    dashboard_srv = start_dashboard_server(ctx, host=host, port=port)
+    dashboard_url = f"http://{host}:{port}"
+    if dashboard_srv is not None:
+        logger.info(f"Browser dashboard running at {dashboard_url}")
+        print(f"DASHBOARD_URL={dashboard_url}")
+        # Best-effort auto-open on Android/Termux.
+        try:
+            import shutil, subprocess
+            opened = False
+            if shutil.which("termux-open-url"):
+                subprocess.Popen(["termux-open-url", dashboard_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                opened = True
+            elif shutil.which("am"):
+                subprocess.Popen(["am", "start", "-a", "android.intent.action.VIEW", "-d", dashboard_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                opened = True
+            elif shutil.which("xdg-open"):
+                subprocess.Popen(["xdg-open", dashboard_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                opened = True
+            if opened:
+                logger.info(f"Opened dashboard in browser: {dashboard_url}")
+        except Exception as e:
+            logger.debug(f"Could not auto-open browser: {e}")
+
+    # Login early so broker balance/funds are visible in GUI.
+    smart_api, client_code = login_smartapi(logger)
+    if smart_api is None or not hasattr(smart_api, "getCandleData"):
+        logger.error("Broker login failed / candle API unavailable; stopping workflow.")
+        return 1
+    ctx.smart_api = smart_api
+    ctx.client_code = client_code
+    try:
+        ctx.refresh_broker_now()
+        logger.info("Broker snapshot refreshed for dashboard (funds/holdings/positions).")
+    except Exception as e:
+        logger.warning(f"Initial broker snapshot refresh failed: {e}")
+
+    # First run positive-news feeder (negative ignored), then wait for pre-open market.
+    news_rows: List[Dict[str, Any]] = []
+    try:
+        ctx.phase = "NEWS_FEEDER"
+        import scanner as _news_scanner
+        logger.info("Running positive market-news feeder first (negative ignored)...")
+        news_rows = _news_scanner.get_positive_market_news_stocks(min_score=7)
+        news_rows = [r for r in (news_rows or []) if str(r.get("bias", "")).upper() == "BUY"]
+        if news_rows:
+            logger.info(
+                "News feeder: %d POSITIVE stocks: %s",
+                len(news_rows),
+                ", ".join(f"{r.get('raw_ticker')}({r.get('score')})" for r in news_rows),
+            )
+        else:
+            logger.info("News feeder: no positive market-news stocks found.")
+    except Exception as e:
+        logger.warning(f"News feeder skipped: {e}")
+
     if not immediate:
         target_dt = datetime.combine(
             now_ist.date(), NSE_PREOPEN_COLLECTION_CLOSE, tzinfo=IST
         )
         if now_ist < target_dt:
             wait_sec = int((target_dt - now_ist).total_seconds())
+            ctx.phase = "WAITING_PREOPEN"
             logger.info(
-                f"Waiting {wait_sec}s for NSE pre-open collection to close "
+                f"News feeder done. Waiting {wait_sec}s for NSE pre-open collection to close "
                 f"({NSE_PREOPEN_COLLECTION_CLOSE.strftime('%H:%M')} IST)..."
             )
             while datetime.now(IST) < target_dt:
+                # keep broker funds fresh on dashboard while waiting
+                try:
+                    if int(time.monotonic() - ctx.last_broker_refresh_ts) >= 120:
+                        ctx.refresh_broker_now()
+                except Exception:
+                    pass
                 time.sleep(min(30, max(1, int((target_dt - datetime.now(IST)).total_seconds()))))
 
     snapshot = get_preopen_snapshot(
@@ -8757,6 +9015,112 @@ def run_index_scaling_workflow(
         logger=logger,
         smart_api=None,
     )
+
+    # Merge positive-news feeder stocks into candidates alongside pre-open/index picks (negative ignored).
+    # Apply a strict price band to news-feeder picks to avoid illiquid penny/very-high-price names.
+    NEWS_FEEDER_MIN_PRICE: float = 100.0
+    NEWS_FEEDER_MAX_PRICE: float = 1500.0
+    if news_rows:
+        existing = {_normalise_symbol(r.get("symbol")) for r in candidates}
+        added_news = []
+        for nr in news_rows:
+            sym = _normalise_symbol(nr.get("raw_ticker") or nr.get("symbol"))
+            if not sym or sym in existing:
+                continue
+            candidates.append({
+                "date": date_str,
+                "index_name": "NEWS_POSITIVE",
+                "symbol": sym,
+                "token": "",
+                "ltp": 0.0,
+                "preopen_vol": 0,
+                "stage": "CANDIDATE",
+                "preopen_pct": 0.0,
+                "news_score": nr.get("score"),
+                "news_catalyst": nr.get("catalyst"),
+                "news_company": nr.get("company"),
+            })
+            existing.add(sym)
+            added_news.append(sym)
+        if added_news:
+            logger.info("Merged positive news feeder into candidates (%d): %s", len(added_news), ", ".join(added_news))
+            # Resolve tokens for added news symbols so workflow can fetch candles.
+            try:
+                news_token_map = load_symbol_tokens(added_news, logger=logger)
+            except Exception as e:
+                news_token_map = {}
+                logger.warning(f"News feeder token resolution failed: {e}")
+            for row in candidates:
+                sym = _normalise_symbol(row.get("symbol"))
+                if sym in news_token_map and not row.get("token"):
+                    exch, tok = news_token_map[sym]
+                    row["exchange"] = exch
+                    row["token"] = tok
+
+            # Price filter (100-1500) for NEWS_POSITIVE candidates using live quotes.
+            news_rows_with_token = [
+                r for r in candidates
+                if str(r.get("index_name")) == "NEWS_POSITIVE" and str(r.get("token") or "").strip()
+            ]
+            news_quotes: Dict[str, Dict[str, Any]] = {}
+            if news_rows_with_token and smart_api is not None:
+                try:
+                    exch_tokens: Dict[str, List[str]] = {}
+                    for r in news_rows_with_token:
+                        exch = str(r.get("exchange") or "NSE")
+                        tok = str(r.get("token") or "").strip()
+                        if tok:
+                            exch_tokens.setdefault(exch, []).append(tok)
+                    news_quotes = fetch_market_quotes(
+                        smart_api, exch_tokens, logger=logger, mode="FULL", batch_size=QUOTE_BATCH_SIZE
+                    )
+                except Exception as e:
+                    logger.warning(f"News feeder price quote fetch failed (will keep unknown-price rows): {e}")
+
+            kept_candidates: List[Dict[str, Any]] = []
+            dropped_price: List[str] = []
+            unknown_price: List[str] = []
+            for row in candidates:
+                if str(row.get("index_name")) != "NEWS_POSITIVE":
+                    kept_candidates.append(row)
+                    continue
+                sym = _normalise_symbol(row.get("symbol"))
+                tok = str(row.get("token") or "").strip()
+                q = news_quotes.get(tok) if tok else None
+                ltp = _quote_float(q, "ltp", "last traded price", "close", "ltpPrice")
+                if ltp is None:
+                    ltp = _as_float(row.get("ltp"))
+                if ltp is not None and ltp > 0:
+                    row["ltp"] = round(float(ltp), 2)
+                    if ltp < NEWS_FEEDER_MIN_PRICE or ltp > NEWS_FEEDER_MAX_PRICE:
+                        dropped_price.append(f"{sym}({ltp:.1f})")
+                        existing.discard(sym)
+                        continue
+                else:
+                    # No live price available: drop news-feeder row (cannot confirm 100-1500 band).
+                    unknown_price.append(sym)
+                    existing.discard(sym)
+                    continue
+                kept_candidates.append(row)
+
+            candidates = kept_candidates
+            if dropped_price:
+                logger.info(
+                    "News feeder price filter %.0f-%.0f dropped %d: %s",
+                    NEWS_FEEDER_MIN_PRICE, NEWS_FEEDER_MAX_PRICE, len(dropped_price), ", ".join(dropped_price[:20]),
+                )
+            if unknown_price:
+                logger.info(
+                    "News feeder price filter %.0f-%.0f dropped %d unknown-price symbols: %s",
+                    NEWS_FEEDER_MIN_PRICE, NEWS_FEEDER_MAX_PRICE, len(unknown_price), ", ".join(unknown_price[:20]),
+                )
+            kept_news = [str(r.get("symbol")) for r in candidates if str(r.get("index_name")) == "NEWS_POSITIVE"]
+            logger.info(
+                "News feeder after price filter (%.0f-%.0f): kept %d: %s",
+                NEWS_FEEDER_MIN_PRICE, NEWS_FEEDER_MAX_PRICE, len(kept_news), ", ".join(kept_news[:30]),
+            )
+        else:
+            logger.info("News feeder: no new positive symbols to merge (already in candidates).")
     csv_path = INDEX_WORKFLOW_OUTPUT_DIR / f"mis_candidates_{date_str}.csv"
     workflow = IndexWorkflowState(
         date_str=date_str,
@@ -8782,26 +9146,25 @@ def run_index_scaling_workflow(
         logger.error("No candidate stocks resolved; nothing to trade.")
         return 1
 
-    smart_api, client_code = login_smartapi(logger)
-    if smart_api is None or not hasattr(smart_api, "getCandleData"):
-        logger.error("Broker login failed / candle API unavailable; stopping workflow.")
-        return 1
-
-    state = DailyTradeState()
-    ctx = RuntimeContext(state=state, logger=logger)
-    ctx.smart_api = smart_api
-    ctx.client_code = client_code
-    ctx.dry_run = not live_mode
+    # Broker already logged in earlier (before pre-open wait) so GUI can show balance.
     candle_fetcher = PacedCandleFetcher(
         smart_api.getCandleData,
         logger=logger,
         min_interval_sec=max(CANDLE_MIN_INTERVAL_SEC, 6.0),
+        cooldown_sec=max(RATE_LIMIT_COOLDOWN_SEC, 60.0),
+        max_cooldown_sec=max(MAX_RATE_LIMIT_COOLDOWN_SEC, 300.0),
+        max_per_minute=min(CANDLE_MAX_PER_MINUTE, 12),
+        max_per_hour=min(CANDLE_MAX_PER_HOUR, 500),
         state_path=LOG_DIR / "candle_rate_limit_state.json",
     )
     ctx.candle_fetcher = candle_fetcher
     ctx.email_reporter = EmailReporter(ctx, logger=logger)
-
-    dashboard_srv = start_dashboard_server(ctx, host=host, port=port)
+    ctx.phase = "RUNNING"
+    try:
+        ctx.refresh_broker_now()
+        logger.info("Broker snapshot refreshed for dashboard (funds/holdings/positions).")
+    except Exception as e:
+        logger.warning(f"Initial broker snapshot refresh failed: {e}")
 
     next_hourly = datetime.combine(
         now_ist.date(), INDEX_WORKFLOW_HOURLY_START, tzinfo=IST
@@ -8883,32 +9246,23 @@ def run_index_scaling_workflow(
                 if candle_fetcher.is_in_cooldown():
                     logger.warning(
                         f"Candle cooldown active ({candle_fetcher.cooldown_remaining_sec()}s); "
-                        f"deferring remaining workflow checks to the next cycle."
+                        f"deferring remaining workflow checks to next cycle (no candle API calls)."
                     )
                     break
                 symbol = str(row.get("symbol") or "")
                 token = str(row.get("token") or "")
                 stage = str(row.get("stage") or "")
                 if stage == "CANDIDATE":
-                    bars, ok = update_incremental_candle_cache(
-                        symbol, token, "FIVE_MINUTE", "5m", 5,
-                        date_str, candle_fetcher, logger, now_ist,
-                        exchange=str(row.get("exchange") or "NSE"),
-                    )
-                    if not ok:
-                        continue
-                    result = evaluate_5m_entry(bars, now_ist)
-                    if not result.get("sufficient") and INDEX_WORKFLOW_EARLY_3M:
-                        # 5m still warming up: use 3m to test an early entry.
-                        # If 3m is incomplete too, wait for the next cycle.
+                    # 3m window: 09:15-09:40 (early entry scan).
+                    if INDEX_WORKFLOW_EARLY_3M and INDEX_WORKFLOW_3M_WINDOW_START <= now_ist.time() <= INDEX_WORKFLOW_3M_WINDOW_END:
                         bars3, ok3 = update_incremental_candle_cache(
                             symbol, token, "THREE_MINUTE", "3m", 3,
                             date_str, candle_fetcher, logger, now_ist,
                             exchange=str(row.get("exchange") or "NSE"),
                         )
                         if not ok3:
-                            continue
-                        result3 = evaluate_3m_entry(bars3, now_ist)
+                            bars3 = load_candle_cache(candle_cache_path(symbol, "3m", date_str))
+                        result3 = evaluate_3m_entry(bars3 or [], now_ist)
                         if result3.get("sufficient") and result3.get("passed"):
                             entered, why = _workflow_try_entry(
                                 ctx, workflow, row, float(result3["price"]),
@@ -8921,10 +9275,28 @@ def run_index_scaling_workflow(
                                     f"volx={result3.get('volume_ratio')}"
                                 )
                             else:
-                                logger.info(
-                                    f"[3M PASS] {symbol} entry deferred: {why}"
-                                )
+                                logger.info(f"[3M PASS] {symbol} entry deferred: {why}")
+                        elif result3.get("sufficient"):
+                            _log_entry_condition_failure(
+                                logger, ctx, symbol=symbol, label="3m",
+                                result=result3, stage="CANDIDATE", now_ist=now_ist,
+                            )
+                            logger.info(f"[3M FAIL] {symbol}: {result3.get('reason')} | {result3.get('condition_summary','')}")
+                            for line in (result3.get("condition_lines") or []):
+                                logger.info("[3M FAIL] %s | %s", symbol, line)
                         continue
+
+                    # 5m check at 09:50+ (once sufficient). On fail -> move to 10m and evaluate immediately.
+                    if now_ist.time() < INDEX_WORKFLOW_5M_EVAL_START:
+                        continue
+                    bars5, ok5 = update_incremental_candle_cache(
+                        symbol, token, "FIVE_MINUTE", "5m", 5,
+                        date_str, candle_fetcher, logger, now_ist,
+                        exchange=str(row.get("exchange") or "NSE"),
+                    )
+                    if not ok5:
+                        bars5 = load_candle_cache(candle_cache_path(symbol, "5m", date_str))
+                    result = evaluate_5m_entry(bars5 or [], now_ist)
                     if not result.get("sufficient"):
                         continue
                     if result.get("passed"):
@@ -8939,35 +9311,66 @@ def run_index_scaling_workflow(
                                 f"volx={result.get('volume_ratio')}"
                             )
                         elif why in ("after_entry_cutoff",):
-                            logger.info(
-                                f"[5M PASS] {symbol} not entered: {why}"
-                            )
+                            logger.info(f"[5M PASS] {symbol} not entered: {why}")
                         else:
-                            logger.info(
-                                f"[5M PASS] {symbol} entry deferred: {why}"
-                            )
+                            logger.info(f"[5M PASS] {symbol} entry deferred: {why}")
                     else:
                         workflow.update_stage(symbol, "MONITOR_10M")
-                        logger.info(
-                            f"[5M FAIL] {symbol}: {result.get('reason')} "
-                            f"-> MONITOR_10M"
+                        _log_entry_condition_failure(
+                            logger, ctx, symbol=symbol, label="5m",
+                            result=result, stage="CANDIDATE->MONITOR_10M", now_ist=now_ist,
                         )
+                        logger.info(
+                            f"[5M FAIL] {symbol}: {result.get('reason')} | {result.get('condition_summary','')} -> MONITOR_10M"
+                        )
+                        for line in (result.get("condition_lines") or []):
+                            logger.info("[5M FAIL] %s | %s", symbol, line)
+
+                        # Immediately evaluate 10m past/cached candles (no wait for fresh 10m).
+                        bars10 = resample_5m_to_10m(bars5 or [])
+                        if not bars10:
+                            bars10 = load_candle_cache(candle_cache_path(symbol, "10m", date_str)) or []
+                        # Only hit 10m API as last resort, never during cooldown.
+                        if not bars10 and candle_fetcher is not None and not candle_fetcher.is_in_cooldown():
+                            bars10_api, _ok10 = update_incremental_candle_cache(
+                                symbol, token, "TEN_MINUTE", "10m", 10,
+                                date_str, candle_fetcher, logger, now_ist,
+                                exchange=str(row.get("exchange") or "NSE"),
+                            )
+                            bars10 = bars10_api or load_candle_cache(candle_cache_path(symbol, "10m", date_str)) or []
+                        result10 = evaluate_10m_breakout(bars10 or [], now_ist)
+                        if result10.get("sufficient") and result10.get("passed"):
+                            entered, why = _workflow_try_entry(
+                                ctx, workflow, row, float(result10["price"]),
+                                now_ist, "10M", logger,
+                            )
+                            if entered:
+                                logger.info(f"[10M PASS] {symbol} immediate (past/cached 10m) {result10.get('checks')}")
+                            else:
+                                logger.info(f"[10M PASS] {symbol} immediate deferred: {why}")
+                        elif result10.get("sufficient"):
+                            logger.info(f"[10M FAIL] {symbol}: {result10.get('reason')} (immediate past/cached 10m)")
+                        else:
+                            logger.info(f"[10M WAIT] {symbol}: {result10.get('reason')} (no fresh wait; used past/cached 10m)")
                 elif stage == "MONITOR_10M":
                     bars5, ok5 = update_incremental_candle_cache(
                         symbol, token, "FIVE_MINUTE", "5m", 5,
                         date_str, candle_fetcher, logger, now_ist,
                         exchange=str(row.get("exchange") or "NSE"),
                     )
-                    bars = resample_5m_to_10m(bars5) if (ok5 and bars5) else []
+                    if not ok5:
+                        bars5 = load_candle_cache(candle_cache_path(symbol, "5m", date_str))
+                    bars = resample_5m_to_10m(bars5 or [])
                     if not bars:
-                        bars, ok = update_incremental_candle_cache(
+                        bars = load_candle_cache(candle_cache_path(symbol, "10m", date_str)) or []
+                    if not bars and candle_fetcher is not None and not candle_fetcher.is_in_cooldown():
+                        bars_api, _ok = update_incremental_candle_cache(
                             symbol, token, "TEN_MINUTE", "10m", 10,
                             date_str, candle_fetcher, logger, now_ist,
                             exchange=str(row.get("exchange") or "NSE"),
                         )
-                        if not ok:
-                            continue
-                    result = evaluate_10m_breakout(bars, now_ist)
+                        bars = bars_api or load_candle_cache(candle_cache_path(symbol, "10m", date_str)) or []
+                    result = evaluate_10m_breakout(bars or [], now_ist)
                     if not result.get("sufficient"):
                         continue
                     if not result.get("passed"):
@@ -9502,6 +9905,17 @@ def simulate_workflow_replay(
                     else:
                         five_rejected[symbol] = str(result.get("reason") or "")
                         stage[symbol] = "MONITOR_10M"
+                        _log_entry_condition_failure(
+                            logger, None, symbol=symbol, label="5m",
+                            result=result, stage="SIM_CANDIDATE->MONITOR_10M", now_ist=when,
+                        )
+                        logger.info(
+                            "[SIM 5M FAIL] %s @ %s: %s | %s",
+                            symbol, when.strftime("%H:%M"), result.get("reason"),
+                            result.get("condition_summary", ""),
+                        )
+                        for line in (result.get("condition_lines") or []):
+                            logger.info("[SIM 5M FAIL] %s | %s", symbol, line)
                 elif early_3m and bars3_by_close.get(symbol):
                     result3 = evaluate_3m_entry(
                         (bars3_by_symbol or {}).get(symbol) or [], when
@@ -9519,6 +9933,17 @@ def simulate_workflow_replay(
                             blocked_reasons[why] = blocked_reasons.get(why, 0) + 1
                     else:
                         three_rejected[symbol] = str(result3.get("reason") or "")
+                        _log_entry_condition_failure(
+                            logger, None, symbol=symbol, label="3m",
+                            result=result3, stage="SIM_CANDIDATE", now_ist=when,
+                        )
+                        logger.info(
+                            "[SIM 3M FAIL] %s @ %s: %s | %s",
+                            symbol, when.strftime("%H:%M"), result3.get("reason"),
+                            result3.get("condition_summary", ""),
+                        )
+                        for line in (result3.get("condition_lines") or []):
+                            logger.info("[SIM 3M FAIL] %s | %s", symbol, line)
             elif stage[symbol] == "MONITOR_10M" and is_five_close:
                 result = evaluate_10m_breakout(ten_bars.get(symbol) or [], when)
                 if not result.get("sufficient"):
@@ -9896,6 +10321,107 @@ def run_index_workflow_simulation(
             + ", ".join(sorted(price_summary["dropped_above_symbols"]))
         )
 
+    # Merge positive market-news stocks (negative ignored) into simulation candidates.
+    # This mirrors live merge_activity_universe() behavior.
+    logger.info("News feeder: fetching positive market-news stocks (negative ignored)...")
+    NEWS_FEEDER_MIN_PRICE: float = 100.0
+    NEWS_FEEDER_MAX_PRICE: float = 1500.0
+    try:
+        import scanner as _news_scanner
+        _news_rows = _news_scanner.get_positive_market_news_stocks(min_score=7)
+        logger.info("News feeder: scanner returned %d positive rows", len(_news_rows or []))
+    except Exception as _e:
+        _news_rows = []
+        logger.warning(f"News scanner unavailable for simulation (skipping): {_e}")
+    if _news_rows:
+        existing = {_normalise_symbol(r.get("symbol")) for r in candidates}
+        added_news = []
+        for nr in _news_rows:
+            sym = _normalise_symbol(nr.get("raw_ticker") or nr.get("symbol"))
+            if not sym or sym in existing:
+                continue
+            candidates.append({
+                "date": sim_date,
+                "index_name": "NEWS_POSITIVE",
+                "symbol": sym,
+                "token": "",
+                "ltp": 0.0,
+                "preopen_vol": 0,
+                "stage": "CANDIDATE",
+                "preopen_pct": 0.0,
+                "news_score": nr.get("score"),
+                "news_catalyst": nr.get("catalyst"),
+                "news_company": nr.get("company"),
+            })
+            existing.add(sym)
+            added_news.append(sym)
+        if added_news:
+            logger.info("News feeder (POSITIVE only, negative ignored): added %d symbols: %s", len(added_news), ", ".join(added_news))
+            # resolve tokens for newly added news symbols
+            try:
+                news_token_map = load_symbol_tokens(added_news, logger=logger)
+            except Exception as e:
+                news_token_map = {}
+                logger.warning(f"News feeder token resolution failed: {e}")
+            missing_tokens = []
+            for row in candidates:
+                sym = _normalise_symbol(row.get("symbol"))
+                if sym in news_token_map and not row.get("token"):
+                    exch, tok = news_token_map[sym]
+                    row["exchange"] = exch
+                    row["token"] = tok
+            for sym in added_news:
+                row = next((r for r in candidates if _normalise_symbol(r.get("symbol")) == sym and str(r.get("index_name")) == "NEWS_POSITIVE"), None)
+                if not row or not row.get("token"):
+                    missing_tokens.append(sym)
+            if missing_tokens:
+                logger.warning("News feeder: no token resolved for %d symbols (will be skipped): %s", len(missing_tokens), ", ".join(missing_tokens))
+            # fetch 5m candles for added news symbols missing bars
+            for pos, row in enumerate([r for r in candidates if str(r.get("index_name")) == "NEWS_POSITIVE"], start=1):
+                symbol = str(row.get("symbol") or "")
+                token = str(row.get("token") or "")
+                if not token or symbol in bars_by_symbol:
+                    continue
+                bars = candle_fetcher.fetch(
+                    {"exchange": str(row.get("exchange") or "NSE"), "symboltoken": token,
+                     "interval": "FIVE_MINUTE", "fromdate": from_intraday, "todate": to_intraday},
+                    use_cache=False,
+                )
+                clean = filter_regular_session_candles(bars or [])
+                if not clean:
+                    logger.info("News feeder: no 5m candles for %s (token=%s)", symbol, token)
+                    continue
+                clean.sort(key=lambda b: str(b[0]))
+                bars_by_symbol[symbol] = clean
+                save_candle_cache(candle_cache_path(symbol, "5m", sim_date), clean, symbol, "5m", sim_date)
+                row["ltp"] = round(float(clean[0][1]), 2)
+                row["preopen_vol"] = int(float(clean[0][5]))
+            # apply price band to news rows too (strict 100-1500 for news feeder)
+            candidates_with_bars = [row for row in candidates if str(row.get("symbol") or "") in bars_by_symbol]
+            news_kept: List[Dict[str, Any]] = []
+            dropped_news: List[str] = []
+            for row in candidates_with_bars:
+                if str(row.get("index_name")) == "NEWS_POSITIVE":
+                    p = _as_float(row.get("ltp"))
+                    sym = str(row.get("symbol") or "")
+                    if p is None or p < NEWS_FEEDER_MIN_PRICE or p > NEWS_FEEDER_MAX_PRICE:
+                        dropped_news.append(f"{sym}({p:.1f})" if p is not None else sym)
+                        continue
+                news_kept.append(row)
+            candidates = news_kept
+            if dropped_news:
+                logger.info(
+                    "News feeder price filter %.0f-%.0f dropped %d: %s",
+                    NEWS_FEEDER_MIN_PRICE, NEWS_FEEDER_MAX_PRICE, len(dropped_news), ", ".join(dropped_news[:20]),
+                )
+            kept_symbols = {str(row.get("symbol") or "") for row in candidates}
+            bars_by_symbol = {symbol: bars for symbol, bars in bars_by_symbol.items() if symbol in kept_symbols}
+            logger.info("After news merge+price filter (100-1500): %d candidates with candles", len(bars_by_symbol))
+        else:
+            logger.info("News feeder: no new positive symbols to add (already present in candidates or empty after normalization).")
+    else:
+        logger.info("News feeder: no positive market-news stocks found (or unavailable).")
+
     logger.info(
         f"Historical candles ready: {len(bars_by_symbol)}/{len(candidates)} symbols"
     )
@@ -10040,6 +10566,8 @@ def run_index_workflow_simulation(
     return 0
 
 
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="AngelOne MIS intraday scanner & browser dashboard")
     parser.add_argument("--host", default=os.getenv("DASHBOARD_HOST", DASHBOARD_HOST))
@@ -10059,13 +10587,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Run the index workflow with the browser dashboard (use with --live for real orders)",
     )
-    parser.add_argument(
-        "--legacy-simulate",
-        nargs="?",
-        const="TODAY",
-        metavar="YYYY-MM-DD",
-        help="Replay the legacy MIS scanner (not the index workflow)",
-    )
+
     parser.add_argument("--improved", action="store_true", help="Enable the opt-in improved profile (default: off)")
     parser.add_argument("--slippage-pct", type=float, default=None, help="Per-side slippage %% applied in --simulate (default: SIM_SLIPPAGE_PCT)")
     parser.add_argument("--test-email", action="store_true", help="Send a test dashboard email and exit")
@@ -10074,13 +10596,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--workflow-now", action="store_true", help="Start the index workflow immediately instead of waiting for the 09:08 pre-open close")
     parser.add_argument("--select-only", action="store_true", help="Only select top-3 indices, write the candidate CSV, email, and exit")
     parser.add_argument("--force-preopen", action="store_true", help="Ignore today's pre-open cache and refetch from NSE")
-    parser.add_argument(
-        "--workflow-simulate",
-        nargs="?",
-        const="YESTERDAY",
-        metavar="YYYY-MM-DD",
-        help="Alias for --simulate (replay the index workflow; no orders/emails)",
-    )
     parser.add_argument(
         "--min-price",
         type=float,
@@ -10130,28 +10645,45 @@ if __name__ == "__main__":
     if args.test_email:
         raise SystemExit(send_test_email())
 
-    # Legacy scanner replay stays available behind an explicit flag.
-    if args.legacy_simulate:
-        run_simulation(
-            sim_date_arg=args.legacy_simulate,
-            host=args.host,
-            port=args.port,
-            serve_dashboard=args.serve,
-            slippage_pct=args.slippage_pct,
-        )
-        raise SystemExit(0)
 
-    # Index-workflow replay: --simulate [date] / --workflow-simulate [date].
-    sim_arg = args.simulate or args.workflow_simulate
+    # Simulation: --simulate [date] [--serve]
+    # Replay index workflow on a past session (no orders/emails).
+    # With --serve, starts dashboard and keeps it running after replay.
+    sim_arg = args.simulate
     if sim_arg:
-        raise SystemExit(
-            run_index_workflow_simulation(
-                date_arg=sim_arg,
-                slippage_pct=args.slippage_pct,
-                min_price=args.min_price,
-                max_price=args.max_price,
-            )
+        logger, _ = setup_daily_logger("mis_sim")
+        dashboard_srv = None
+        ctx = None
+        if args.serve:
+            ctx = RuntimeContext(state=DailyTradeState(date_str=str(sim_arg)), logger=logger)
+            ctx.mode = "SIMULATION"
+            ctx.phase = "SIMULATING"
+            ctx.dry_run = True
+            dashboard_srv = start_dashboard_server(ctx, host=args.host, port=args.port)
+            if dashboard_srv is not None:
+                logger.info(f"Simulation dashboard running at http://{args.host}:{args.port}")
+                print(f"DASHBOARD_URL=http://{args.host}:{args.port}")
+
+        rc = run_index_workflow_simulation(
+            date_arg=sim_arg,
+            slippage_pct=args.slippage_pct,
+            min_price=args.min_price,
+            max_price=args.max_price,
         )
+
+        if ctx is not None:
+            ctx.phase = "SIMULATION_COMPLETE"
+        if args.serve:
+            logger.info("Simulation complete. Dashboard still running; press Ctrl+C to exit.")
+            try:
+                while True:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                if dashboard_srv is not None:
+                    dashboard_srv.shutdown()
+        raise SystemExit(rc)
 
     # Index workflow: --serve (DRY_RUN) or --live --serve (real orders).
     # --index-workflow is kept as a backwards-compatible alias.
